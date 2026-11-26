@@ -1,0 +1,19 @@
+[package]
+name = "limon-notes"
+version = "1.0.0"
+description = "Limon Notes"
+authors = ["Limon Digital Technologies"]
+edition = "2021"
+
+[lib]
+name = "limon_notes_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["image-png"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.56"

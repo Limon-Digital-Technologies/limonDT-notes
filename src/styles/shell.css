@@ -1,0 +1,19 @@
+.app-shell {
+  display: flex;
+  width: min(100% - 48px, 1440px);
+  height: 100%;
+  min-height: 0;
+  flex-direction: column;
+  margin: 0 auto;
+  padding: 16px 0;
+}
+.topbar { display: flex; min-height: 64px; flex: 0 0 64px; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 12px; }
+.brand { display: flex; min-width: 230px; align-items: center; gap: 12px; }
+.brand__logo { display: grid; width: 48px; height: 48px; flex: 0 0 48px; place-items: center; overflow: hidden; border-radius: 15px; }
+.brand__logo img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.brand__copy { display: flex; flex-direction: column; gap: 3px; }
+.brand__copy strong { font-size: 17px; font-weight: 800; letter-spacing: -.5px; }
+.brand__copy strong span { color: var(--blue); }
+.brand__copy small { color: #59677f; font-size: 10px; font-weight: 600; text-shadow: 0 1px 6px rgba(255,255,255,.72); }
+.account-trigger { display: grid; width: 40px; height: 40px; flex: 0 0 40px; place-items: center; padding: 0; border: 1px solid #e3e8f2; border-radius: 12px; background: #fff; color: #586b9b; cursor: pointer; }
+.account-trigger:hover { border-color: #b9c7ff; background: #f5f7ff; color: #4361ee; box-shadow: 0 5px 14px rgba(58,79,156,.12); }
