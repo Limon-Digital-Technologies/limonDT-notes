@@ -1990,6 +1990,16 @@ try {
     </main>`;
 }
 
+if (isTauri()) {
+  void invoke("get_storage_warning")
+    .then((warning) => {
+      if (!warning) return;
+      console.error("[Limon Notes] Shared storage migration failed:", warning);
+      showToast(t("Не удалось перенести данные в общее хранилище: ") + warning);
+    })
+    .catch((error) => console.error("[Limon Notes] Could not read storage status:", error));
+}
+
 if (supabaseConfigError || !supabase) {
   state.accountReady = true;
   state.accountAuthMessage = { type: "error", text: "Не настроено подключение к Supabase." };

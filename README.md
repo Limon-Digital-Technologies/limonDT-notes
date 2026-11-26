@@ -33,3 +33,8 @@ cannot launch desktop apps.
 
 Notes content remains local to the device for now; this connection registry is
 the foundation for future Limon ID features, not cloud note synchronization.
+
+On Windows, if Limon Hub has configured shared ecosystem storage, Notes copies
+its existing WebView profile to `LimonDT\Data\notes` on first launch and leaves
+the original profile untouched. Without a configured shared location, Notes
+continues to use its normal per-user WebView profile.

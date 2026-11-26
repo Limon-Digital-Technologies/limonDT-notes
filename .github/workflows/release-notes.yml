@@ -1,0 +1,50 @@
+name: Publish Limon Notes
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run Notes tests
+        run: npm test
+
+      - name: Publish Windows release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: Limon Notes v__VERSION__
+          releaseBody: |
+            ## Install Limon Notes on Windows
+
+            Download the Windows MSI or setup installer attached to this release.
+            Notes data remains local to your Windows account. If Limon Hub has
+            configured shared ecosystem storage, existing Notes data is copied
+            to that location on first launch.
+          releaseDraft: false
+          prerelease: false
+          generateReleaseNotes: true
+          args: --bundles msi,nsis
