@@ -1,40 +1,73 @@
 # Limon Notes
 
-## Development
+Limon Notes is a Windows desktop app for keeping personal notes, checklists, and
+small project plans together. Organize notes with tags, format text, attach and
+crop photos, and connect related Limon apps with mentions.
 
-```powershell
-npm install
-npm run tauri -- dev
-```
+**[Download the latest Windows version](https://github.com/Limon-Digital-Technologies/limonDT-notes/releases/latest)**
+· [All releases](https://github.com/Limon-Digital-Technologies/limonDT-notes/releases)
 
-## Limon ID app connections
+## What you can do
 
-From the repository root, apply
-`supabase/migrations/20261125000500_track_user_app_connections.sql` in the
-Supabase SQL Editor after the app catalog migration. Notes and Calculator record
-the current app for the signed-in Supabase user in `user_app_connections`.
-Row-level security restricts these records to their owner.
+- Write text notes, checklists, or a mix of both.
+- Search notes and filter them by tag.
+- Format selected text as bold, italic, underlined, or strikethrough; create
+  lists, headings, quotes, and adjust text size.
+- Add photos, resize and crop them, and choose how they sit alongside text.
+- Add mini-notes that appear when selected checklist items are completed.
+- Mention connected apps in the Limon ecosystem.
+- Choose Russian or English, light or dark mode, and translucent or Liquid
+  Glass appearance.
 
-An app can appear in the `@` suggestions only after the user has signed in to
-that app with the same Limon ID. To onboard another ecosystem app, add its
-metadata to `app_catalog` and upsert its app ID to `user_app_connections` after
-authentication. Unpublished app metadata is only readable by users who have
-connected that app.
+## Download and install
 
-Selecting a suggestion inserts an inline app chip without the `@` prefix. The
-same chip is shown in note previews, note details, and when editing existing
-mentions. In the Notes desktop app, clicking a Calculator chip opens Calculator
-when its app link is registered. On Windows, Calculator registers its
-`limon-calculator://` app link on startup; restart Calculator once after updating
-it to enable launching from Notes. Other ecosystem apps can use the same
-`limon-<app-id>://open` scheme and register their matching
-`limon-<app-id>.exe` path in the current user's registry. Browser previews
-cannot launch desktop apps.
+1. Open the [latest release](https://github.com/Limon-Digital-Technologies/limonDT-notes/releases/latest).
+2. In **Assets**, download `Limon.Notes_<version>_x64-setup.exe` and open it to
+   install the app. The `.msi` installer is also available as an alternative.
+3. Launch **Limon Notes** from the Start menu.
 
-Notes content remains local to the device for now; this connection registry is
-the foundation for future Limon ID features, not cloud note synchronization.
+Installers are provided for Windows x64.
 
-On Windows, if Limon Hub has configured shared ecosystem storage, Notes copies
-its existing WebView profile to `LimonDT\Data\notes` on first launch and leaves
-the original profile untouched. Without a configured shared location, Notes
-continues to use its normal per-user WebView profile.
+## Your notes and privacy
+
+Notes and attached photos are stored locally on your device. Cloud
+synchronization is not currently available. If Limon Hub has configured shared
+ecosystem storage, Notes can use that location for its local data.
+
+---
+
+# Limon Notes
+
+Limon Notes — настольное приложение для Windows, в котором удобно хранить
+заметки, списки задач и небольшие планы. Используйте теги и поиск,
+форматирование текста, фотографии и упоминания приложений экосистемы Limon.
+
+**[Скачать последнюю версию для Windows](https://github.com/Limon-Digital-Technologies/limonDT-notes/releases/latest)**
+· [Все версии](https://github.com/Limon-Digital-Technologies/limonDT-notes/releases)
+
+## Возможности
+
+- Текстовые заметки, списки задач и их сочетание.
+- Поиск заметок и фильтрация по тегам.
+- Форматирование выделенного текста: жирный, курсив, подчёркивание,
+  зачёркивание, списки, заголовки, цитаты и размер шрифта.
+- Добавление, изменение размера и кадрирование фотографий.
+- Мини-заметки, которые можно показывать после выполнения задач.
+- Упоминания подключённых приложений экосистемы Limon.
+- Русский и английский языки, светлая и тёмная темы, полупрозрачное оформление
+  и «Жидкое стекло».
+
+## Как установить
+
+1. Откройте [страницу последнего релиза](https://github.com/Limon-Digital-Technologies/limonDT-notes/releases/latest).
+2. В разделе **Assets** скачайте `Limon.Notes_<версия>_x64-setup.exe` и запустите
+   установщик. Также доступен установщик `.msi`.
+3. Запустите **Limon Notes** из меню «Пуск».
+
+Установщики предназначены для Windows x64.
+
+## Хранение данных
+
+Заметки и фотографии хранятся локально на устройстве; облачная синхронизация
+пока не поддерживается. Если в Limon Hub настроено общее хранилище экосистемы,
+Notes может использовать его для локальных данных.

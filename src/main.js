@@ -12,6 +12,15 @@ import "@fontsource/inter/800.css";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { Effect, getCurrentWindow } from "@tauri-apps/api/window";
 import { connectAppForUser, fetchConnectedApps } from "./lib/app-connections.js";
+import {
+  createNoteImageMarker,
+  deleteNoteImages,
+  extractNoteImageIds,
+  legacyImageCropToRect,
+  loadNoteImage,
+  saveNoteImage,
+  splitNoteContent,
+} from "./lib/note-images.js";
 import { supabase, supabaseConfigError } from "./lib/supabase.js";
 import notesLogo from "../assets/notes-logo.png";
 
@@ -69,6 +78,26 @@ const translations = {
     "Текст": "Text", "Список задач": "Checklist", "Текст + задачи": "Text + checklist",
     "Тег": "Tag", "Создать": "Create", "Отмена": "Cancel", "Сохранить": "Save",
     "Содержимое": "Content", "Мини-заметки": "Mini notes", "Добавить ветку": "Add branch",
+    "Добавить фото": "Add photo", "Фото": "Photo", "Перекрывать текст": "Overlap text",
+    "Не перекрывать текст": "Do not overlap text", "Удалить фото": "Delete photo",
+    "Обрезать фото": "Crop photo", "Обрезка фото": "Crop photo", "Масштаб": "Zoom",
+    "Сбросить обрезку": "Reset crop", "Потяните маркеры рамки, чтобы обрезать фото.": "Drag the frame handles to crop the photo.",
+    "Перетащите рамку, чтобы сместить область.": "Drag the frame to move the crop area.",
+    "Изображение": "Image", "Добавьте фото в формате PNG, JPEG, WebP или GIF.": "Add a PNG, JPEG, WebP, or GIF image.",
+    "Размер фото не должен превышать 25 МБ.": "Image size must not exceed 25 MB.",
+    "Не удалось добавить фото.": "Could not add the image.",
+    "Не удалось загрузить фото.": "Could not load the image.",
+    "Настройки фото": "Photo options", "Изменить размер": "Resize",
+    "Жирный": "Bold", "Курсив": "Italic", "Зачёркнутый": "Strikethrough",
+    "Подчёркнутый": "Underline", "Маркированный список": "Bulleted list",
+    "Нумерованный список": "Numbered list", "Заголовок": "Heading",
+    "Обычный текст": "Normal text", "Размер текста": "Text size",
+    "Форматирование текста": "Text formatting", "Цитата": "Quote", "По умолчанию": "Default",
+    "Списки": "Lists", "Маркированный": "Bulleted", "Нумерованный": "Numbered",
+    "Стиль абзаца": "Paragraph style",
+    "Сбросить размер": "Reset size",
+    "Сброс": "Reset",
+    "Сначала сохраните или отмените изменения.": "Save or cancel your changes first.",
     "Редактировать": "Edit", "Добавить элемент": "Add item", "Удалить элемент": "Remove item",
     "Показать": "Show", "Всегда": "Always", "После всех задач": "After all tasks",
     "После задачи": "After a task", "Нет подходящих заметок": "No matching notes",
@@ -184,6 +213,7 @@ const state = {
   selectedId: null,
   selectedNotebookId: null,
   editorOpen: false,
+  inlineEditorOpen: false,
   notebookEditorOpen: false,
   tagEditorOpen: false,
   createMenuOpen: false,
@@ -203,6 +233,17 @@ const state = {
   mentionContext: null,
   mentionCandidates: [],
   mentionActiveIndex: 0,
+  selectedNoteImageId: null,
+  noteImageMenuOpen: false,
+  noteImageResize: null,
+  noteImageMove: null,
+  noteImageCrop: null,
+  noteImageCropDrag: null,
+  draggedNoteImage: null,
+  noteImageInsertionRange: null,
+  pendingNoteImageIds: new Set(),
+  noteImageUrls: new Map(),
+  richTextSelection: null,
   draft: freshDraft(),
 };
 
@@ -275,11 +316,15 @@ function restoreItemFromTrash(type, id) {
 
 function permanentlyDeleteItem(type, id) {
   const collection = collectionFor(type);
+  const deletedItem = collection.find((item) => item.id === id);
   const nextCollection = collection.filter((item) => item.id !== id);
   if (nextCollection.length === collection.length) return;
   if (type === "note") state.notes = nextCollection;
   else state.notebooks = nextCollection;
   saveItemCollection(type);
+  if (type === "note" && deletedItem) {
+    void deleteUnreferencedNoteImages(extractNoteImageIds(deletedItem.content));
+  }
 }
 
 function saveCustomTags() {
@@ -396,6 +441,7 @@ function icon(name) {
 
 function render() {
   saveSettings();
+  root.querySelector("[data-image-crop-dialog]")?.remove();
   for (const mentionMenu of root.querySelectorAll("[data-mention-menu]")) {
     if (mentionMenu.parentElement === root) mentionMenu.remove();
   }
@@ -428,10 +474,17 @@ function render() {
     updateAccountDrawer();
   }
   updateDeleteConfirmation();
+  if (state.noteImageCrop) {
+    root.insertAdjacentHTML("beforeend", renderImageCropDialog());
+    const cropImage = root.querySelector("[data-image-crop-stage] img");
+    cropImage?.addEventListener("load", updateImageCropPreview, { once: true });
+    updateImageCropPreview();
+  }
+  void hydrateNoteImages(root);
   requestAnimationFrame(() => {
     const editor = root.querySelector(".editor-panel");
     if (editorShouldBeOpen && !editorWasOpen) editor?.classList.add("is-open");
-    if (state.mentionContext && state.editorOpen) renderMentionMenu();
+    if (state.mentionContext && (state.editorOpen || state.inlineEditorOpen)) renderMentionMenu();
   });
 }
 
@@ -495,7 +548,9 @@ function updateAccountDrawer() {
 
 function closeEditor() {
   const editor = root.querySelector(".editor-panel");
+  discardPendingNoteImages();
   state.editorOpen = false;
+  state.inlineEditorOpen = false;
   state.mentionContext = null;
   state.mentionCandidates = [];
   const mentionMenu = root.querySelector("[data-mention-menu]");
@@ -759,7 +814,7 @@ function renderMain() {
   const note = selectedNote();
   return `
     <section class="note-canvas">
-      ${notebook ? renderNotebookDetail(notebook) : note ? renderNoteDetail(note) : `
+      ${state.inlineEditorOpen ? renderInlineNoteEditor() : notebook ? renderNotebookDetail(notebook) : note ? renderNoteDetail(note) : `
         <div class="canvas-empty">
           <div class="canvas-empty__art">${icon("note")}</div>
           <strong>${t("Нет заметок")}</strong>
@@ -767,6 +822,57 @@ function renderMain() {
         </div>`}
       ${state.tagEditorOpen ? renderTagEditor() : state.notebookEditorOpen ? renderNotebookEditor() : state.editorOpen ? renderEditor() : ""}
     </section>`;
+}
+
+function renderInlineNoteEditor() {
+  const draft = state.draft;
+  return `
+    <article class="note-inline-editor">
+      <form id="note-editor-form" class="note-inline-editor__form">
+        <div class="note-inline-editor__scroll">
+          <header class="note-inline-editor__header">
+            <input class="note-inline-editor__title" name="title" maxlength="80" value="${escapeHtml(draft.title)}" placeholder="${t("Название")}" aria-label="${t("Название")}" required>
+            <div class="note-inline-editor__controls">
+              <label>${t("Тег")}<select name="tag">
+                ${allTags().map((tag) => `<option value="${escapeHtml(tag)}" ${draft.tag === tag ? "selected" : ""}>${escapeHtml(t(tag))}</option>`).join("")}
+              </select></label>
+              <label>${t("Тип заметки")}<select name="type">
+                ${["text", "checklist", "mixed"].map((type) => `<option value="${type}" ${draft.type === type ? "selected" : ""}>${type === "text" ? t("Текст") : type === "checklist" ? t("Список задач") : t("Текст + задачи")}</option>`).join("")}
+              </select></label>
+              <button type="button" class="note-inline-editor__cancel" data-editor-close>${t("Отмена")}</button>
+            </div>
+          </header>
+          <div class="mention-field note-inline-editor__content">
+            <label>${t("Содержимое")}</label>
+            <div class="note-image-tools">
+              <button type="button" class="note-image-add" data-add-note-image aria-label="${t("Добавить фото")}">${icon("plus")} ${t("Добавить фото")}</button>
+              <input type="file" data-note-image-input accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+            </div>
+            <div class="note-content-editor" data-note-content contenteditable="true" role="textbox" aria-multiline="true" aria-label="${t("Содержимое")}" data-placeholder="${t("Содержимое")}">${renderEditableContent(draft)}</div>
+            <div class="mention-menu" data-mention-menu hidden></div>
+          </div>
+          ${draft.type !== "text" ? `
+            <section class="task-editor">
+              <div class="section-heading"><span>${t("Список задач")}</span><button type="button" data-add-task>${icon("plus")} ${t("Добавить элемент")}</button></div>
+              <div data-task-list>
+                ${draft.tasks.map((task, index) => `
+                  <div class="task-row"><input type="text" data-task-draft="${index}" value="${escapeHtml(task.text)}" placeholder="${t("Содержимое")}"><button type="button" data-remove-task="${index}" aria-label="${t("Удалить элемент")}">${icon("trash")}</button></div>`).join("")}
+              </div>
+            </section>` : ""}
+          <details class="note-inline-editor__branches" ${draft.branches.length ? "open" : ""}>
+            <summary>${t("Мини-заметки")} · ${draft.branches.length}</summary>
+            <section class="branches-editor">
+              <div class="section-heading"><span>${t("Мини-заметки")}</span><button type="button" data-add-branch>${icon("plus")} ${t("Добавить ветку")}</button></div>
+              ${draft.branches.map((branch, index) => renderBranchEditor(branch, index, draft.tasks)).join("")}
+            </section>
+          </details>
+        </div>
+        <div class="note-inline-editor__actions">
+          <button type="button" class="button button--secondary" data-editor-close>${t("Отмена")}</button>
+          <button type="submit" class="button button--primary">${t("Сохранить")}</button>
+        </div>
+      </form>
+    </article>`;
 }
 
 function renderNoteDetail(note) {
@@ -777,7 +883,7 @@ function renderNoteDetail(note) {
         <div><span class="note-tag note-tag--${tagClass(note.tag)}"${tagStyle(note.tag)}>${escapeHtml(t(note.tag))}</span><h1>${escapeHtml(note.title)}</h1>${renderItemDates(dates)}</div>
         <button type="button" class="detail-edit" data-edit-note="${note.id}">${t("Редактировать")}</button>
       </header>
-      ${note.type !== "checklist" && note.content ? `<div class="note-detail__text">${renderNoteContent(note)}</div>` : ""}
+      ${note.content ? `<div class="note-detail__text">${renderNoteContent(note)}</div>` : ""}
       ${note.type !== "text" && note.tasks?.length ? `<div class="checklist">
         ${note.tasks.map((task, index) => `
           <label class="checklist-item ${task.done ? "is-done" : ""}">
@@ -940,13 +1046,114 @@ function renderNotebookDetail(notebook) {
 }
 
 function renderNoteContent(note) {
-  let content = escapeHtml(note.content || "");
-  for (const mention of note.mentions || []) {
-    if (!mention?.name) continue;
-    const token = escapeHtml(`@${mention.name}`);
-    content = content.split(token).join(renderMentionChip(mention, false, false, true));
-  }
-  return content.replace(/\n/g, "<br>");
+  return renderNoteText(note.content, note.mentions || [], false, true);
+}
+
+function renderNoteImage(image, editable) {
+  const imagePosition = image.overlap
+    ? `left:${image.x}%;top:${image.y}%;`
+    : "";
+  const imageClasses = [
+    "note-image",
+    editable ? "note-image--editable" : "note-image--view",
+    image.overlap ? "note-image--overlap" : "",
+    image.crop?.active ? "note-image--cropped" : "",
+    editable && state.selectedNoteImageId === image.id ? "is-selected" : "",
+  ].filter(Boolean).join(" ");
+  const crop = image.crop?.active ? image.crop : null;
+  const controls = editable ? [
+    `<button type="button" class="note-image__menu-trigger" data-image-menu aria-label="${t("Настройки фото")}" title="${t("Настройки фото")}">⋯</button>`,
+    `<span class="note-image__menu" data-image-menu-content ${state.selectedNoteImageId === image.id && state.noteImageMenuOpen ? "" : "hidden"}><button type="button" data-image-toggle-overlap>${t(image.overlap ? "Не перекрывать текст" : "Перекрывать текст")}</button><button type="button" data-image-crop>${t("Обрезать фото")}</button><button type="button" data-image-delete>${t("Удалить фото")}</button></span>`,
+    `<span class="note-image__resize" data-image-resize role="button" tabindex="-1" aria-label="${t("Изменить размер")}" title="${t("Изменить размер")}"></span>`,
+  ].join("") : "";
+  return `<span class="${imageClasses}" data-note-image data-image-id="${escapeHtml(image.id)}" data-image-width="${image.width}" data-image-overlap="${image.overlap ? "true" : "false"}" data-image-x="${image.x}" data-image-y="${image.y}" data-image-crop-active="${crop ? "true" : "false"}" data-image-crop-mode="${crop?.mode || ""}" data-image-crop-x="${crop?.x ?? 0}" data-image-crop-y="${crop?.y ?? 0}" data-image-crop-width="${crop?.width ?? 100}" data-image-crop-height="${crop?.height ?? 100}" data-image-crop-zoom="${crop?.zoom ?? 100}" data-image-crop-aspect="${crop?.aspect ?? ""}" ${editable ? 'contenteditable="false" draggable="true"' : ""} style="width:${image.width}%;${imagePosition}"><img data-note-image-src="${escapeHtml(image.id)}" alt="${t("Изображение")}" draggable="false">${controls}</span>`;
+}
+
+function imageCropRectangle(image, crop) {
+  const aspect = Math.min(100, Math.max(0.01, Number(crop.aspect) || image.naturalWidth / image.naturalHeight));
+  if (!Number.isFinite(aspect)) return null;
+  if (crop.mode !== "rect") return legacyImageCropToRect(crop, aspect);
+  const x = Math.min(99, Math.max(0, Number(crop.x) || 0));
+  const y = Math.min(99, Math.max(0, Number(crop.y) || 0));
+  const width = Math.min(100 - x, Math.max(1, Number(crop.width) || 100));
+  const height = Math.min(100 - y, Math.max(1, Number(crop.height) || 100));
+  return { ...crop, x, y, width, height, aspect };
+}
+
+function applyImageCropLayout(wrapper, image, crop) {
+  if (!wrapper || !image || !crop?.active) return;
+  const rect = imageCropRectangle(image, crop);
+  if (!rect) return;
+  const aspect = image.naturalWidth / image.naturalHeight;
+  const frameAspect = aspect * rect.width / rect.height;
+  const frameWidth = wrapper.getBoundingClientRect().width;
+  if (!Number.isFinite(frameAspect) || frameAspect <= 0 || !frameWidth) return;
+  const frameHeight = frameWidth / frameAspect;
+  const imageWidth = frameWidth * 100 / rect.width;
+  const imageHeight = frameHeight * 100 / rect.height;
+  wrapper.dataset.imageCropMode = "rect";
+  wrapper.dataset.imageCropAspect = String(aspect);
+  wrapper.dataset.imageCropX = String(rect.x);
+  wrapper.dataset.imageCropY = String(rect.y);
+  wrapper.dataset.imageCropWidth = String(rect.width);
+  wrapper.dataset.imageCropHeight = String(rect.height);
+  wrapper.style.aspectRatio = `${frameAspect}`;
+  wrapper.style.height = `${frameHeight}px`;
+  image.style.position = "absolute";
+  image.style.width = `${imageWidth}px`;
+  image.style.height = `${imageHeight}px`;
+  image.style.left = `${-frameWidth * rect.x / rect.width}px`;
+  image.style.top = `${-frameHeight * rect.y / rect.height}px`;
+  image.style.maxWidth = "none";
+  image.style.maxHeight = "none";
+  image.style.objectFit = "fill";
+  image.style.borderRadius = "0";
+}
+
+async function hydrateNoteImages(container) {
+  const imageElements = container.querySelectorAll("[data-note-image-src]:not([src])");
+  await Promise.all([...imageElements].map(async (element) => {
+    const id = element.dataset.noteImageSrc;
+    try {
+      let url = state.noteImageUrls.get(id);
+      if (!url) {
+        const blob = await loadNoteImage(id);
+        if (!blob) throw new Error(`Image "${id}" is missing from local storage.`);
+        url = URL.createObjectURL(blob);
+        state.noteImageUrls.set(id, url);
+      }
+      if (element.isConnected) {
+        element.src = url;
+        const wrapper = element.closest("[data-note-image]");
+        if (element.complete && element.naturalWidth) {
+          applyImageCropLayout(wrapper, element, wrapper?.dataset.imageCropActive === "true" ? {
+            active: true,
+            mode: wrapper.dataset.imageCropMode,
+            x: Number(wrapper.dataset.imageCropX),
+            y: Number(wrapper.dataset.imageCropY),
+            width: Number(wrapper.dataset.imageCropWidth),
+            height: Number(wrapper.dataset.imageCropHeight),
+            zoom: Number(wrapper.dataset.imageCropZoom),
+            aspect: Number(wrapper.dataset.imageCropAspect),
+          } : null);
+        } else if (wrapper?.dataset.imageCropActive === "true") {
+          element.addEventListener("load", () => applyImageCropLayout(wrapper, element, {
+            active: true,
+            mode: wrapper.dataset.imageCropMode,
+            x: Number(wrapper.dataset.imageCropX),
+            y: Number(wrapper.dataset.imageCropY),
+            width: Number(wrapper.dataset.imageCropWidth),
+            height: Number(wrapper.dataset.imageCropHeight),
+            zoom: Number(wrapper.dataset.imageCropZoom),
+            aspect: Number(wrapper.dataset.imageCropAspect),
+          }), { once: true });
+        }
+      }
+    } catch (error) {
+      console.error(`[Limon Notes] Failed to load note image "${id}":`, error);
+      if (element.isConnected) element.alt = t("Не удалось загрузить фото.");
+    }
+  }));
 }
 
 function showToast(message) {
@@ -963,6 +1170,115 @@ function showToast(message) {
   }, 3600);
 }
 
+function noteImageInsertionRange(editor) {
+  const selection = window.getSelection();
+  if (selection?.rangeCount && editor.contains(selection.anchorNode)) return selection.getRangeAt(0).cloneRange();
+  const savedRange = state.noteImageInsertionRange;
+  if (savedRange && editor.contains(savedRange.commonAncestorContainer)) return savedRange.cloneRange();
+  const range = document.createRange();
+  range.selectNodeContents(editor);
+  range.collapse(false);
+  return range;
+}
+
+function captureNoteImageInsertionPoint() {
+  const editor = root.querySelector("[data-note-content]");
+  if (editor) state.noteImageInsertionRange = noteImageInsertionRange(editor);
+}
+
+async function prepareNoteImage(file) {
+  const supportedTypes = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+  if (!supportedTypes.includes(file.type)) throw new Error(t("Добавьте фото в формате PNG, JPEG, WebP или GIF."));
+  if (file.size > 25 * 1024 * 1024) throw new Error(t("Размер фото не должен превышать 25 МБ."));
+  if (file.type === "image/gif") return file;
+
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 2000 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Could not prepare the image canvas.");
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  const compressed = await new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error("Could not encode the image."));
+    }, "image/webp", 0.84);
+  });
+  if (compressed.size > 25 * 1024 * 1024) throw new Error(t("Размер фото не должен превышать 25 МБ."));
+  return compressed;
+}
+
+async function insertNoteImageFiles(files) {
+  const editor = root.querySelector("[data-note-content]");
+  if (!editor) return;
+  let range = noteImageInsertionRange(editor);
+
+  for (const file of files) {
+    try {
+      const blob = await prepareNoteImage(file);
+      const id = globalThis.crypto?.randomUUID?.() || `image-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      await saveNoteImage(id, blob);
+      state.pendingNoteImageIds.add(id);
+      const image = { id, width: 42, overlap: false, x: 0, y: 0 };
+      const template = document.createElement("template");
+      template.innerHTML = renderNoteImage(image, true);
+      const wrapper = template.content.firstElementChild;
+      if (!wrapper) throw new Error("Could not create the image element.");
+      wrapper.classList.add("is-selected");
+
+      range.deleteContents();
+      range.insertNode(wrapper);
+      range = document.createRange();
+      range.setStartAfter(wrapper);
+      range.collapse(true);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      state.noteImageInsertionRange = range.cloneRange();
+      state.selectedNoteImageId = id;
+      state.noteImageMenuOpen = false;
+      await hydrateNoteImages(wrapper);
+      editor.focus();
+      syncDraftFromForm();
+    } catch (error) {
+      console.error("[Limon Notes] Failed to insert note image:", error);
+      const message = error instanceof Error ? error.message : "";
+      const supportedTypesMessage = t("Добавьте фото в формате PNG, JPEG, WebP или GIF.");
+      const sizeMessage = t("Размер фото не должен превышать 25 МБ.");
+      showToast(message === supportedTypesMessage || message === sizeMessage ? message : t("Не удалось добавить фото."));
+    }
+  }
+}
+
+function imageReferencesInNotes() {
+  return new Set(state.notes.flatMap((note) => extractNoteImageIds(note.content)));
+}
+
+async function deleteUnreferencedNoteImages(imageIds) {
+  const referencedIds = imageReferencesInNotes();
+  const unusedIds = [...new Set(imageIds)].filter((id) => !referencedIds.has(id));
+  if (!unusedIds.length) return;
+  try {
+    await deleteNoteImages(unusedIds);
+    for (const id of unusedIds) {
+      const url = state.noteImageUrls.get(id);
+      if (url) URL.revokeObjectURL(url);
+      state.noteImageUrls.delete(id);
+    }
+  } catch (error) {
+    console.error("[Limon Notes] Failed to remove unused note images:", error);
+  }
+}
+
+function discardPendingNoteImages() {
+  const pendingIds = [...state.pendingNoteImageIds];
+  state.pendingNoteImageIds.clear();
+  void deleteUnreferencedNoteImages(pendingIds);
+}
+
 async function openMentionedApp(appId) {
   if (!isTauri()) {
     showToast(t("Запуск связанных приложений доступен в настольной версии Notes."));
@@ -977,12 +1293,18 @@ async function openMentionedApp(appId) {
 }
 
 function renderNotePreview(note) {
-  let content = escapeHtml(note.content || "").replace(/\r\n/g, " ").replace(/\n/g, " ");
-  for (const mention of note.mentions || []) {
-    if (!mention?.name) continue;
-    content = content.split(escapeHtml(`@${mention.name}`)).join(renderMentionChip(mention, false, true));
-  }
-  return content;
+  const content = note.content?.startsWith("[[limon-rich:1]]")
+    ? extractRichText(note.content.slice("[[limon-rich:1]]".length))
+    : note.content;
+  return splitNoteContent(content).map((part) => {
+    if (part.type === "image") return ` [${t("Фото")}] `;
+    let content = escapeHtml(part.value).replace(/\r\n/g, " ").replace(/\n/g, " ");
+    for (const mention of note.mentions || []) {
+      if (!mention?.name) continue;
+      content = content.split(escapeHtml(`@${mention.name}`)).join(renderMentionChip(mention, false, true));
+    }
+    return content;
+  }).join("");
 }
 
 function renderMentionChip(mention, editable = false, compact = false, interactive = false) {
@@ -1002,13 +1324,7 @@ function renderMentionChip(mention, editable = false, compact = false, interacti
 }
 
 function renderEditableContent(draft) {
-  let content = escapeHtml(draft.content || "").replace(/\r\n/g, "\n");
-  const mentions = [...(draft.mentions || [])].filter((mention) => mention?.name).sort((a, b) => b.name.length - a.name.length);
-  for (const mention of mentions) {
-    const token = escapeHtml(`@${mention.name}`);
-    content = content.split(token).join(renderMentionChip(mention, true));
-  }
-  return content.replace(/\n/g, "<br>");
+  return renderNoteText(draft.content, draft.mentions || [], true, false);
 }
 
 function serializeEditorContent(editor) {
@@ -1016,12 +1332,150 @@ function serializeEditorContent(editor) {
     if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || "";
     if (node.nodeType !== Node.ELEMENT_NODE) return "";
     if (node.matches("[data-mention-chip]")) return `@${node.dataset.mentionName || node.textContent}`;
-    if (node.tagName === "BR") return "\n";
+    if (node.matches("[data-note-image]")) {
+      return createNoteImageMarker({
+        id: node.dataset.imageId,
+        width: node.dataset.imageWidth,
+        overlap: node.dataset.imageOverlap === "true",
+        x: node.dataset.imageX,
+        y: node.dataset.imageY,
+        crop: node.dataset.imageCropActive !== "true" ? null : node.dataset.imageCropMode === "rect" ? {
+          active: true,
+          mode: "rect",
+          x: node.dataset.imageCropX,
+          y: node.dataset.imageCropY,
+          width: node.dataset.imageCropWidth,
+          height: node.dataset.imageCropHeight,
+          aspect: node.dataset.imageCropAspect,
+        } : {
+          active: true,
+          x: node.dataset.imageCropX,
+          y: node.dataset.imageCropY,
+          zoom: node.dataset.imageCropZoom,
+          aspect: node.dataset.imageCropAspect,
+        },
+      });
+    }
+    if (node.tagName === "BR") return "<br>";
     const content = [...node.childNodes].map(serialize).join("");
+    const tagNames = {
+      B: "strong", STRONG: "strong", I: "em", EM: "em",
+      S: "s", STRIKE: "s", DEL: "s", U: "u",
+      UL: "ul", OL: "ol", LI: "li", P: "p", DIV: "div",
+      H1: "h1", H2: "h2", H3: "h3", BLOCKQUOTE: "blockquote",
+      CODE: "code", PRE: "pre",
+    };
+    if (node.tagName === "FONT") {
+      const size = fontSizeFromLegacyValue(node.getAttribute("size"));
+      return `<span style="font-size:${size}px">${content}</span>`;
+    }
+    if (node.tagName === "SPAN") {
+      const size = sanitizeFontSize(node.style.fontSize);
+      return size ? `<span style="font-size:${size}px">${content}</span>` : content;
+    }
+    const tagName = tagNames[node.tagName];
+    return tagName ? `<${tagName}>${content}</${tagName}>` : content;
+  };
+  const hasFormatting = editor.querySelector("b, strong, i, em, s, strike, del, u, ul, ol, li, p, h1, h2, h3, blockquote, code, pre, font, span[style]");
+  if (hasFormatting) return `[[limon-rich:1]]${serialize(editor)}`;
+  const serializePlain = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || "";
+    if (node.nodeType !== Node.ELEMENT_NODE) return "";
+    if (node.matches("[data-mention-chip]")) return `@${node.dataset.mentionName || node.textContent}`;
+    if (node.matches("[data-note-image]")) {
+      return createNoteImageMarker({
+        id: node.dataset.imageId,
+        width: node.dataset.imageWidth,
+        overlap: node.dataset.imageOverlap === "true",
+        x: node.dataset.imageX,
+        y: node.dataset.imageY,
+        crop: node.dataset.imageCropActive !== "true" ? null : {
+          active: true,
+          mode: node.dataset.imageCropMode,
+          x: node.dataset.imageCropX,
+          y: node.dataset.imageCropY,
+          width: node.dataset.imageCropWidth,
+          height: node.dataset.imageCropHeight,
+          aspect: node.dataset.imageCropAspect,
+        },
+      });
+    }
+    if (node.tagName === "BR") return "\n";
+    const content = [...node.childNodes].map(serializePlain).join("");
     if (node !== editor && ["DIV", "P"].includes(node.tagName) && !content.endsWith("\n")) return `${content}\n`;
     return content;
   };
-  return serialize(editor).replace(/\n+$/, "");
+  return serializePlain(editor).replace(/\n+$/, "");
+}
+
+function sanitizeFontSize(value) {
+  const size = Number.parseFloat(String(value || ""));
+  return Number.isFinite(size) ? Math.min(72, Math.max(8, Math.round(size))) : 0;
+}
+
+function fontSizeFromLegacyValue(value) {
+  const sizes = { 1: 10, 2: 12, 3: 14, 4: 16, 5: 24, 6: 32, 7: 48 };
+  return sizes[value] || 14;
+}
+
+function extractRichText(html) {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const extract = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || "";
+    if (node.nodeType !== Node.ELEMENT_NODE) return "";
+    if (node.tagName === "BR") return "\n";
+    const text = [...node.childNodes].map(extract).join("");
+    return ["DIV", "P", "LI", "H1", "H2", "H3"].includes(node.tagName) ? `${text}\n` : text;
+  };
+  return extract(template.content).replace(/\n+$/, "");
+}
+
+function renderNoteText(value, mentions, editable, interactive) {
+  const richContent = String(value || "").startsWith("[[limon-rich:1]]");
+  if (!richContent) {
+    return splitNoteContent(value).map((part) => {
+      if (part.type === "image") return renderNoteImage(part.image, editable);
+      return renderNoteTextRun(part.value, mentions, editable, interactive);
+    }).join("");
+  }
+  const template = document.createElement("template");
+  template.innerHTML = String(value).slice("[[limon-rich:1]]".length);
+  const renderNode = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return splitNoteContent(node.nodeValue).map((part) => (
+      part.type === "image"
+        ? renderNoteImage(part.image, editable)
+        : renderNoteTextRun(part.value, mentions, editable, interactive)
+    )).join("");
+    if (node.nodeType !== Node.ELEMENT_NODE) return "";
+    if (node.tagName === "BR") return "<br>";
+    if (["SCRIPT", "STYLE", "IFRAME", "OBJECT", "SVG", "MATH"].includes(node.tagName)) return "";
+    const content = [...node.childNodes].map(renderNode).join("");
+    if (node.tagName === "FONT") return `<span style="font-size:${fontSizeFromLegacyValue(node.getAttribute("size"))}px">${content}</span>`;
+    if (node.tagName === "SPAN") {
+      const size = sanitizeFontSize(node.style.fontSize);
+      return size ? `<span style="font-size:${size}px">${content}</span>` : content;
+    }
+    const tags = {
+      B: "strong", STRONG: "strong", I: "em", EM: "em",
+      S: "s", STRIKE: "s", DEL: "s", U: "u",
+      UL: "ul", OL: "ol", LI: "li", P: "p", DIV: "div",
+      H1: "h1", H2: "h2", H3: "h3", BLOCKQUOTE: "blockquote",
+      CODE: "code", PRE: "pre",
+    };
+    const tag = tags[node.tagName];
+    return tag ? `<${tag}>${content}</${tag}>` : content;
+  };
+  return [...template.content.childNodes].map(renderNode).join("");
+}
+
+function renderNoteTextRun(value, mentions, editable, interactive) {
+  let content = escapeHtml(value).replace(/\r\n/g, "\n").replace(/\n/g, "<br>");
+  for (const mention of [...mentions].filter((item) => item?.name).sort((a, b) => b.name.length - a.name.length)) {
+    const token = escapeHtml(`@${mention.name}`);
+    content = content.split(token).join(renderMentionChip(mention, editable, false, interactive));
+  }
+  return content;
 }
 
 function collectEditorMentions(editor) {
@@ -1090,11 +1544,15 @@ function renderEditor() {
             ${allTags().map((tag) => `<option value="${escapeHtml(tag)}" ${draft.tag === tag ? "selected" : ""}>${escapeHtml(t(tag))}</option>`).join("")}
           </select></label>
         </div>
-        ${draft.type !== "checklist" ? `
-          <div class="mention-field">
-            <label>${t("Содержимое")}<div class="note-content-editor" data-note-content contenteditable="true" role="textbox" aria-multiline="true" aria-label="${t("Содержимое")}" data-placeholder="${t("Содержимое")}">${renderEditableContent(draft)}</div></label>
-            <div class="mention-menu" data-mention-menu hidden></div>
-          </div>` : ""}
+        <div class="mention-field">
+          <label>${t("Содержимое")}</label>
+          <div class="note-image-tools">
+            <button type="button" class="note-image-add" data-add-note-image aria-label="${t("Добавить фото")}">${icon("plus")} ${t("Добавить фото")}</button>
+            <input type="file" data-note-image-input accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+          </div>
+          <div class="note-content-editor" data-note-content contenteditable="true" role="textbox" aria-multiline="true" aria-label="${t("Содержимое")}" data-placeholder="${t("Содержимое")}">${renderEditableContent(draft)}</div>
+          <div class="mention-menu" data-mention-menu hidden></div>
+        </div>
         ${draft.type !== "text" ? `
           <section class="task-editor">
             <div class="section-heading"><span>${t("Список задач")}</span><button type="button" data-add-task>${icon("plus")} ${t("Добавить элемент")}</button></div>
@@ -1182,6 +1640,54 @@ function renderConnectedApp(app) {
     <span class="connected-app__icon connected-app__icon--${color}">${escapeHtml(app.icon_text)}</span>
     <span><strong>${escapeHtml(app.name)}</strong><small>Limon</small></span>
   </div>`;
+}
+
+function renderImageCropDialog() {
+  const crop = state.noteImageCrop;
+  if (!crop) return "";
+  return `<div class="image-crop-dialog" data-image-crop-dialog>
+    <button class="image-crop-dialog__scrim" type="button" data-image-crop-cancel aria-label="${t("Отмена")}"></button>
+    <section class="image-crop-dialog__panel" role="dialog" aria-modal="true" aria-labelledby="image-crop-title">
+      <header class="image-crop-dialog__header"><div><span class="eyebrow">${t("Фото")}</span><h2 id="image-crop-title">${t("Обрезка фото")}</h2></div><button type="button" class="image-crop-dialog__close" data-image-crop-cancel aria-label="${t("Отмена")}">×</button></header>
+      <div class="image-crop-stage" data-image-crop-stage>
+        <div class="image-crop-media" data-image-crop-media>
+        <img src="${escapeHtml(crop.src)}" alt="${t("Изображение")}" draggable="false">
+          <div class="image-crop-box" data-image-crop-box ${crop.draft.active ? "" : "hidden"} style="left:${crop.draft.x}%;top:${crop.draft.y}%;width:${crop.draft.width}%;height:${crop.draft.height}%">
+            <span class="image-crop-box__handle image-crop-box__handle--n" data-image-crop-handle="n" aria-hidden="true"></span>
+            <span class="image-crop-box__handle image-crop-box__handle--ne" data-image-crop-handle="ne" aria-hidden="true"></span>
+            <span class="image-crop-box__handle image-crop-box__handle--e" data-image-crop-handle="e" aria-hidden="true"></span>
+            <span class="image-crop-box__handle image-crop-box__handle--se" data-image-crop-handle="se" aria-hidden="true"></span>
+            <span class="image-crop-box__handle image-crop-box__handle--s" data-image-crop-handle="s" aria-hidden="true"></span>
+            <span class="image-crop-box__handle image-crop-box__handle--sw" data-image-crop-handle="sw" aria-hidden="true"></span>
+            <span class="image-crop-box__handle image-crop-box__handle--w" data-image-crop-handle="w" aria-hidden="true"></span>
+            <span class="image-crop-box__handle image-crop-box__handle--nw" data-image-crop-handle="nw" aria-hidden="true"></span>
+          </div>
+        </div>
+      </div>
+      <p class="image-crop-help">${t("Потяните маркеры рамки, чтобы обрезать фото.")} ${t("Перетащите рамку, чтобы сместить область.")}</p>
+      <footer class="image-crop-dialog__actions"><button type="button" data-image-crop-reset>${t("Сбросить обрезку")}</button><span></span><button type="button" data-image-crop-cancel>${t("Отмена")}</button><button type="button" class="button button--primary" data-image-crop-save>${t("Сохранить")}</button></footer>
+    </section>
+  </div>`;
+}
+
+function updateImageCropPreview() {
+  const crop = state.noteImageCrop;
+  const stage = root.querySelector("[data-image-crop-stage]");
+  const media = root.querySelector("[data-image-crop-media]");
+  const image = media?.querySelector("img");
+  const box = root.querySelector("[data-image-crop-box]");
+  if (!crop || !stage || !media || !image || !box || !image.naturalWidth || !image.naturalHeight) return;
+  const scale = Math.min(
+    Math.max(1, stage.clientWidth - 16) / image.naturalWidth,
+    Math.max(1, stage.clientHeight - 16) / image.naturalHeight,
+  );
+  media.style.width = `${image.naturalWidth * scale}px`;
+  media.style.height = `${image.naturalHeight * scale}px`;
+  box.hidden = !crop.draft.active;
+  box.style.left = `${crop.draft.x}%`;
+  box.style.top = `${crop.draft.y}%`;
+  box.style.width = `${crop.draft.width}%`;
+  box.style.height = `${crop.draft.height}%`;
 }
 
 function renderAccountAuthMessage() {
@@ -1390,6 +1896,20 @@ function renderMentionMenu() {
 
 window.addEventListener("resize", () => {
   if (state.mentionContext) positionMentionMenu(root.querySelector("[data-mention-menu]"));
+  for (const wrapper of root.querySelectorAll("[data-image-crop-active='true']")) {
+    const image = wrapper.querySelector("img");
+    if (image?.naturalWidth && image.naturalHeight) {
+      applyImageCropLayout(wrapper, image, {
+        active: true,
+        mode: wrapper.dataset.imageCropMode,
+        x: Number(wrapper.dataset.imageCropX),
+        y: Number(wrapper.dataset.imageCropY),
+        width: Number(wrapper.dataset.imageCropWidth),
+        height: Number(wrapper.dataset.imageCropHeight),
+        aspect: Number(wrapper.dataset.imageCropAspect),
+      });
+    }
+  }
 });
 root.addEventListener("scroll", () => {
   if (state.mentionContext) positionMentionMenu(root.querySelector("[data-mention-menu]"));
@@ -1427,12 +1947,16 @@ function insertAppMention(appId) {
 }
 
 function openEditor(note = null) {
+  discardPendingNoteImages();
   state.createMenuOpen = false;
   state.trashOpen = false;
   state.notebookEditorOpen = false;
   state.tagEditorOpen = false;
   state.selectedNotebookId = null;
-  state.editorOpen = true;
+  state.editorOpen = !note;
+  state.inlineEditorOpen = Boolean(note);
+  state.selectedNoteImageId = null;
+  state.noteImageMenuOpen = false;
   state.draft = note ? {
     id: note.id,
     title: note.title,
@@ -1511,8 +2035,351 @@ root.addEventListener("pointercancel", (event) => {
   if (drag && drag.pointerId === event.pointerId) settleNotebookDrag(drag, false);
 });
 
+function openNoteImageCrop(image) {
+  const imageElement = image.querySelector("img");
+  if (!imageElement?.src) {
+    showToast(t("Не удалось загрузить фото."));
+    return;
+  }
+  syncDraftFromForm();
+  const active = image.dataset.imageCropActive === "true";
+  const aspect = Number(image.dataset.imageCropAspect) || imageElement.naturalWidth / imageElement.naturalHeight;
+  const existingCrop = active && image.dataset.imageCropMode === "rect"
+    ? {
+      active: true,
+      mode: "rect",
+      x: Number(image.dataset.imageCropX),
+      y: Number(image.dataset.imageCropY),
+      width: Number(image.dataset.imageCropWidth),
+      height: Number(image.dataset.imageCropHeight),
+      aspect,
+    }
+    : active ? legacyImageCropToRect({
+      x: Number(image.dataset.imageCropX),
+      y: Number(image.dataset.imageCropY),
+      zoom: Number(image.dataset.imageCropZoom),
+    }, aspect) : null;
+  state.noteImageCrop = {
+    id: image.dataset.imageId,
+    src: imageElement.currentSrc || imageElement.src,
+    draft: existingCrop || {
+      active: true,
+      mode: "rect",
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+      aspect: Number(image.dataset.imageCropAspect) || aspect,
+    },
+  };
+  state.noteImageMenuOpen = false;
+  render();
+}
+
+function closeNoteImageCrop() {
+  state.noteImageCrop = null;
+  state.noteImageCropDrag = null;
+  root.querySelector("[data-image-crop-dialog]")?.remove();
+}
+
+function saveNoteImageCrop() {
+  const crop = state.noteImageCrop;
+  if (!crop) return;
+  const image = [...root.querySelectorAll("[data-note-image]")]
+    .find((element) => element.dataset.imageId === crop.id);
+  if (!image) {
+    closeNoteImageCrop();
+    showToast(t("Не удалось загрузить фото."));
+    return;
+  }
+  image.dataset.imageCropActive = String(crop.draft.active);
+  image.dataset.imageCropMode = "rect";
+  image.dataset.imageCropX = String(crop.draft.x);
+  image.dataset.imageCropY = String(crop.draft.y);
+  image.dataset.imageCropWidth = String(crop.draft.width);
+  image.dataset.imageCropHeight = String(crop.draft.height);
+  image.dataset.imageCropAspect = String(crop.draft.aspect);
+  image.classList.toggle("note-image--cropped", crop.draft.active);
+  const imageElement = image.querySelector("img");
+  if (crop.draft.active) applyImageCropLayout(image, imageElement, crop.draft);
+  else {
+    image.style.removeProperty("aspect-ratio");
+    image.style.removeProperty("height");
+    ["position", "left", "top", "width", "height", "max-width", "max-height", "object-fit", "border-radius", "transform"]
+      .forEach((property) => imageElement?.style.removeProperty(property));
+  }
+  closeNoteImageCrop();
+  syncDraftFromForm();
+}
+
+function closeRichTextMenu() {
+  document.querySelector("[data-rich-text-menu]")?.remove();
+  state.richTextSelection = null;
+}
+
+function restoreRichTextSelection() {
+  const saved = state.richTextSelection;
+  if (!saved?.editor.isConnected) return false;
+  saved.editor.focus();
+  const selection = window.getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(saved.range);
+  return Boolean(selection);
+}
+
+function keepRichTextMenuInViewport(menu) {
+  const bounds = menu.getBoundingClientRect();
+  const top = Math.max(8, Math.min(bounds.top, window.innerHeight - bounds.height - 8));
+  const left = Math.max(8, Math.min(bounds.left, window.innerWidth - bounds.width - 8));
+  menu.style.top = `${top}px`;
+  menu.style.left = `${left}px`;
+}
+
+function openRichTextMenu(event, editor, range) {
+  closeRichTextMenu();
+  state.richTextSelection = { editor, range: range.cloneRange() };
+  const menu = document.createElement("div");
+  menu.className = "rich-text-menu";
+  menu.dataset.richTextMenu = "";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", t("Форматирование текста"));
+  menu.innerHTML = `
+    <div class="rich-text-menu__format">
+      <div class="rich-text-menu__row">
+        <button type="button" role="menuitem" data-rich-command="bold" aria-label="${t("Жирный")}" title="${t("Жирный")}"><strong>B</strong></button>
+        <button type="button" role="menuitem" data-rich-command="italic" aria-label="${t("Курсив")}" title="${t("Курсив")}"><em>I</em></button>
+        <button type="button" role="menuitem" data-rich-command="strikeThrough" aria-label="${t("Зачёркнутый")}" title="${t("Зачёркнутый")}"><s>S</s></button>
+        <button type="button" role="menuitem" data-rich-command="underline" aria-label="${t("Подчёркнутый")}" title="${t("Подчёркнутый")}"><u>U</u></button>
+      </div>
+    </div>
+    <div class="rich-text-menu__group">
+      <span class="rich-text-menu__label">${t("Списки")}</span>
+      <div class="rich-text-menu__row rich-text-menu__lists">
+        <button type="button" role="menuitem" data-rich-command="insertUnorderedList" aria-label="${t("Маркированный список")}" title="${t("Маркированный список")}"><b>•</b>${t("Маркированный")}</button>
+        <button type="button" role="menuitem" data-rich-command="insertOrderedList" aria-label="${t("Нумерованный список")}" title="${t("Нумерованный список")}"><b>1.</b>${t("Нумерованный")}</button>
+      </div>
+    </div>
+    <div class="rich-text-menu__group">
+      <span class="rich-text-menu__label">${t("Стиль абзаца")}</span>
+      <div class="rich-text-menu__row rich-text-menu__blocks">
+        <button type="button" data-rich-block="p" aria-label="${t("Обычный текст")}" title="${t("Обычный текст")}">¶</button>
+        <button type="button" data-rich-block="h2" aria-label="H2" title="H2">H2</button>
+        <button type="button" data-rich-block="h3" aria-label="H3" title="H3">H3</button>
+        <button type="button" data-rich-block="blockquote" aria-label="${t("Цитата")}" title="${t("Цитата")}">“</button>
+      </div>
+    </div>
+    <div class="rich-text-menu__group">
+      <button class="rich-text-menu__size-toggle" type="button" data-rich-size-toggle aria-expanded="false">${t("Размер текста")}<span>⌄</span></button>
+      <div class="rich-text-menu__sizes" data-rich-sizes hidden>
+        ${[10, 12, 14, 16, 24, 32, 48].map((size) => `<button type="button" data-rich-font-size="${size}">${size}px</button>`).join("")}
+        <button type="button" data-rich-font-size="default" title="${t("Сбросить размер")}">${t("Сброс")}</button>
+      </div>
+    </div>`;
+  const menuWidth = Math.min(280, Math.max(0, window.innerWidth - 16));
+  const left = Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8));
+  const top = Math.max(8, Math.min(event.clientY, window.innerHeight - 300));
+  menu.style.width = `${menuWidth}px`;
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+  document.body.appendChild(menu);
+  menu.addEventListener("mousedown", (menuEvent) => {
+    if (menuEvent.target.closest("button")) menuEvent.preventDefault();
+  });
+  menu.addEventListener("click", (menuEvent) => {
+    const button = menuEvent.target.closest("[data-rich-command]");
+    if (button && restoreRichTextSelection()) {
+      menuEvent.preventDefault();
+      document.execCommand(button.dataset.richCommand, false);
+      syncDraftFromForm();
+      closeRichTextMenu();
+      return;
+    }
+    const blockButton = menuEvent.target.closest("[data-rich-block]");
+    if (blockButton && restoreRichTextSelection()) {
+      menuEvent.preventDefault();
+      document.execCommand("formatBlock", false, `<${blockButton.dataset.richBlock}>`);
+      syncDraftFromForm();
+      closeRichTextMenu();
+      return;
+    }
+    const sizeToggle = menuEvent.target.closest("[data-rich-size-toggle]");
+    if (sizeToggle) {
+      const sizes = menu.querySelector("[data-rich-sizes]");
+      sizes.hidden = !sizes.hidden;
+      sizeToggle.setAttribute("aria-expanded", String(!sizes.hidden));
+      keepRichTextMenuInViewport(menu);
+      return;
+    }
+    const sizeButton = menuEvent.target.closest("[data-rich-font-size]");
+    if (!sizeButton || !restoreRichTextSelection()) return;
+    menuEvent.preventDefault();
+    for (const font of editor.querySelectorAll("font[size]")) {
+      const span = document.createElement("span");
+      span.style.fontSize = `${fontSizeFromLegacyValue(font.getAttribute("size"))}px`;
+      span.innerHTML = font.innerHTML;
+      font.replaceWith(span);
+    }
+    const commandSizes = { 10: 1, 12: 2, 14: 3, 16: 4, 24: 5, 32: 6, 48: 7, default: 3 };
+    const requestedSize = sizeButton.dataset.richFontSize === "default" ? 11 : Number(sizeButton.dataset.richFontSize);
+    document.execCommand("fontSize", false, String(commandSizes[sizeButton.dataset.richFontSize]));
+    for (const font of editor.querySelectorAll("font[size]")) {
+      const span = document.createElement("span");
+      span.style.fontSize = `${requestedSize}px`;
+      span.innerHTML = font.innerHTML;
+      font.replaceWith(span);
+    }
+    syncDraftFromForm();
+    closeRichTextMenu();
+  });
+}
+
+root.addEventListener("contextmenu", (event) => {
+  const editor = event.target.closest("[data-note-content]");
+  const selection = window.getSelection();
+  if (!editor || !selection || selection.isCollapsed || !selection.toString().trim() || !selection.rangeCount) {
+    closeRichTextMenu();
+    return;
+  }
+  const range = selection.getRangeAt(0);
+  if (!editor.contains(range.commonAncestorContainer) ||
+      [...editor.querySelectorAll("[data-note-image], [data-mention-chip]")].some((item) => range.intersectsNode(item))) {
+    closeRichTextMenu();
+    return;
+  }
+  event.preventDefault();
+  openRichTextMenu(event, editor, range);
+});
+
+document.addEventListener("pointerdown", (event) => {
+  if (!event.target.closest("[data-rich-text-menu]")) closeRichTextMenu();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && document.querySelector("[data-rich-text-menu]")) closeRichTextMenu();
+});
+
 root.addEventListener("click", (event) => {
   const target = event.target;
+  if (target.closest("[data-image-crop-cancel]")) {
+    closeNoteImageCrop();
+    return;
+  }
+  if (target.closest("[data-image-crop-reset]")) {
+    if (state.noteImageCrop) {
+      state.noteImageCrop.draft = {
+        active: false,
+        mode: "rect",
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+        aspect: state.noteImageCrop.draft.aspect,
+      };
+      updateImageCropPreview();
+    }
+    return;
+  }
+  if (target.closest("[data-image-crop-save]")) {
+    saveNoteImageCrop();
+    return;
+  }
+  const navigationWhileEditing = target.closest(
+    "[data-note-id], [data-notebook-id], [data-delete-note], [data-delete-notebook], [data-trash-toggle], [data-tag-filter], [data-create-note], [data-create-notebook], [data-create-tag]",
+  );
+  if (state.inlineEditorOpen && navigationWhileEditing) {
+    showToast(t("Сначала сохраните или отмените изменения."));
+    return;
+  }
+  const imageMenuTrigger = target.closest("[data-image-menu]");
+  if (imageMenuTrigger) {
+    event.preventDefault();
+    const image = imageMenuTrigger.closest("[data-note-image]");
+    if (!image) return;
+    state.selectedNoteImageId = image.dataset.imageId;
+    state.noteImageMenuOpen = !state.noteImageMenuOpen;
+    root.querySelectorAll("[data-note-image]").forEach((item) => {
+      item.classList.toggle("is-selected", item === image);
+      const menu = item.querySelector("[data-image-menu-content]");
+      if (menu) menu.hidden = item !== image || !state.noteImageMenuOpen;
+    });
+    return;
+  }
+  const cropButton = target.closest("[data-image-crop]");
+  if (cropButton) {
+    event.preventDefault();
+    const image = cropButton.closest("[data-note-image]");
+    if (image) openNoteImageCrop(image);
+    return;
+  }
+  const overlapToggle = target.closest("[data-image-toggle-overlap]");
+  if (overlapToggle) {
+    event.preventDefault();
+    const image = overlapToggle.closest("[data-note-image]");
+    const editor = image?.closest("[data-note-content]");
+    if (!image || !editor) return;
+    const enableOverlap = image.dataset.imageOverlap !== "true";
+    if (enableOverlap) {
+      const imageBounds = image.getBoundingClientRect();
+      const editorBounds = editor.getBoundingClientRect();
+      const maxX = Math.max(0, 100 - imageBounds.width / editorBounds.width * 100);
+      const maxY = Math.max(0, 100 - imageBounds.height / editorBounds.height * 100);
+      image.dataset.imageX = String(Math.round(Math.min(maxX, Math.max(0, (imageBounds.left - editorBounds.left) / editorBounds.width * 100))));
+      image.dataset.imageY = String(Math.round(Math.min(maxY, Math.max(0, (imageBounds.top - editorBounds.top) / editorBounds.height * 100))));
+      image.style.left = `${image.dataset.imageX}%`;
+      image.style.top = `${image.dataset.imageY}%`;
+    } else {
+      image.style.removeProperty("left");
+      image.style.removeProperty("top");
+      image.dataset.imageX = "0";
+      image.dataset.imageY = "0";
+    }
+    image.dataset.imageOverlap = String(enableOverlap);
+    image.classList.toggle("note-image--overlap", enableOverlap);
+    overlapToggle.textContent = t(enableOverlap ? "Не перекрывать текст" : "Перекрывать текст");
+    state.noteImageMenuOpen = false;
+    image.querySelector("[data-image-menu-content]").hidden = true;
+    syncDraftFromForm();
+    return;
+  }
+  const deleteImageButton = target.closest("[data-image-delete]");
+  if (deleteImageButton) {
+    event.preventDefault();
+    const image = deleteImageButton.closest("[data-note-image]");
+    if (!image) return;
+    image.remove();
+    state.selectedNoteImageId = null;
+    state.noteImageMenuOpen = false;
+    syncDraftFromForm();
+    return;
+  }
+  const addImageButton = target.closest("[data-add-note-image]");
+  if (addImageButton) {
+    event.preventDefault();
+    captureNoteImageInsertionPoint();
+    root.querySelector("[data-note-image-input]")?.click();
+    return;
+  }
+  const imageInput = target.closest("[data-note-image-input]");
+  if (imageInput) return;
+  const imageWrapper = target.closest("[data-note-image]");
+  if (imageWrapper?.closest("[data-note-content]")) {
+    state.selectedNoteImageId = imageWrapper.dataset.imageId;
+    state.noteImageMenuOpen = false;
+    root.querySelectorAll("[data-note-image]").forEach((item) => {
+      item.classList.toggle("is-selected", item === imageWrapper);
+      const menu = item.querySelector("[data-image-menu-content]");
+      if (menu) menu.hidden = true;
+    });
+    return;
+  }
+  if (target.closest("[data-note-content]")) {
+    state.selectedNoteImageId = null;
+    state.noteImageMenuOpen = false;
+    root.querySelectorAll("[data-note-image]").forEach((item) => {
+      item.classList.remove("is-selected");
+      const menu = item.querySelector("[data-image-menu-content]");
+      if (menu) menu.hidden = true;
+    });
+  }
   const createOptions = target.closest("[data-create-options]");
   if (createOptions) {
     state.createMenuOpen = !state.createMenuOpen;
@@ -1722,6 +2589,238 @@ root.addEventListener("click", (event) => {
     render();
   }
 });
+
+function caretRangeAtPoint(x, y) {
+  if (document.caretRangeFromPoint) return document.caretRangeFromPoint(x, y);
+  const caret = document.caretPositionFromPoint?.(x, y);
+  if (!caret) return null;
+  const range = document.createRange();
+  range.setStart(caret.offsetNode, caret.offset);
+  range.collapse(true);
+  return range;
+}
+
+root.addEventListener("change", (event) => {
+  if (!event.target.matches("[data-note-image-input]")) return;
+  const files = [...event.target.files];
+  event.target.value = "";
+  void insertNoteImageFiles(files);
+});
+
+root.addEventListener("paste", (event) => {
+  const editor = event.target.closest("[data-note-content]");
+  if (!editor) return;
+  const files = [...(event.clipboardData?.items || [])]
+    .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (!files.length) return;
+  event.preventDefault();
+  void insertNoteImageFiles(files);
+});
+
+root.addEventListener("dragstart", (event) => {
+  const image = event.target.closest("[data-note-image]");
+  if (!image?.closest("[data-note-content]") || !event.dataTransfer) return;
+  state.draggedNoteImage = image;
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("text/plain", image.dataset.imageId);
+  image.classList.add("is-dragging");
+});
+
+root.addEventListener("dragend", () => {
+  state.draggedNoteImage?.classList.remove("is-dragging");
+  state.draggedNoteImage = null;
+});
+
+root.addEventListener("dragover", (event) => {
+  const editor = event.target.closest("[data-note-content]");
+  if (!editor) return;
+  if (state.draggedNoteImage) {
+    event.preventDefault();
+    const range = caretRangeAtPoint(event.clientX, event.clientY);
+    if (range && editor.contains(range.startContainer)) {
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    }
+    return;
+  }
+  if ([...(event.dataTransfer?.items || [])].some((item) => item.kind === "file" && item.type.startsWith("image/"))) {
+    event.preventDefault();
+  }
+});
+
+root.addEventListener("drop", (event) => {
+  const editor = event.target.closest("[data-note-content]");
+  if (!editor) return;
+  if (state.draggedNoteImage) {
+    event.preventDefault();
+    const image = state.draggedNoteImage;
+    let range = caretRangeAtPoint(event.clientX, event.clientY);
+    if (!range || !editor.contains(range.startContainer) || image.contains(range.startContainer)) {
+      range = document.createRange();
+      range.selectNodeContents(editor);
+      range.collapse(false);
+    }
+    range.insertNode(image);
+    image.classList.remove("is-dragging");
+    const selection = window.getSelection();
+    range = document.createRange();
+    range.setStartAfter(image);
+    range.collapse(true);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    state.draggedNoteImage = null;
+    state.noteImageInsertionRange = range.cloneRange();
+    syncDraftFromForm();
+    return;
+  }
+  const files = [...(event.dataTransfer?.files || [])].filter((file) => file.type.startsWith("image/"));
+  if (files.length) {
+    event.preventDefault();
+    void insertNoteImageFiles(files);
+  }
+});
+
+root.addEventListener("pointerdown", (event) => {
+  const cropBox = event.target.closest("[data-image-crop-box]");
+  if (cropBox && state.noteImageCrop && event.button === 0) {
+    event.preventDefault();
+    const media = cropBox.closest("[data-image-crop-media]");
+    const bounds = media.getBoundingClientRect();
+    state.noteImageCropDrag = {
+      pointerId: event.pointerId,
+      box: cropBox,
+      mode: event.target.closest("[data-image-crop-handle]")?.dataset.imageCropHandle || "move",
+      bounds,
+      startX: event.clientX,
+      startY: event.clientY,
+      startCrop: { ...state.noteImageCrop.draft },
+    };
+    cropBox.setPointerCapture?.(event.pointerId);
+    return;
+  }
+  const resizeHandle = event.target.closest("[data-image-resize]");
+  const image = resizeHandle?.closest("[data-note-image]") || event.target.closest("[data-note-image]");
+  const editor = image?.closest("[data-note-content]");
+  if (!image || !editor || event.button !== 0) return;
+
+  if (resizeHandle) {
+    event.preventDefault();
+    const editorWidth = Math.max(1, editor.clientWidth);
+    state.noteImageResize = {
+      pointerId: event.pointerId,
+      image,
+      editorWidth,
+      startX: event.clientX,
+      startWidth: image.getBoundingClientRect().width,
+    };
+    resizeHandle.setPointerCapture?.(event.pointerId);
+    return;
+  }
+
+  if (image.dataset.imageOverlap === "true" && !event.target.closest("[data-image-menu], [data-image-menu-content]")) {
+    event.preventDefault();
+    const editorBounds = editor.getBoundingClientRect();
+    const imageBounds = image.getBoundingClientRect();
+    state.noteImageMove = {
+      pointerId: event.pointerId,
+      image,
+      editor,
+      editorBounds,
+      startX: event.clientX,
+      startY: event.clientY,
+      imageX: Number(image.dataset.imageX) || 0,
+      imageY: Number(image.dataset.imageY) || 0,
+      imageHeightPercent: imageBounds.height / Math.max(1, editorBounds.height) * 100,
+    };
+    image.setPointerCapture?.(event.pointerId);
+  }
+});
+
+root.addEventListener("pointermove", (event) => {
+  const cropDrag = state.noteImageCropDrag;
+  if (cropDrag?.pointerId === event.pointerId && state.noteImageCrop) {
+    const { startCrop, mode, bounds } = cropDrag;
+    const deltaX = (event.clientX - cropDrag.startX) / Math.max(1, bounds.width) * 100;
+    const deltaY = (event.clientY - cropDrag.startY) / Math.max(1, bounds.height) * 100;
+    const minimum = 2;
+    let { x, y, width, height } = startCrop;
+    if (mode === "move") {
+      x = Math.min(100 - width, Math.max(0, startCrop.x + deltaX));
+      y = Math.min(100 - height, Math.max(0, startCrop.y + deltaY));
+    } else {
+      if (mode.includes("w")) {
+        const right = startCrop.x + startCrop.width;
+        x = Math.min(right - minimum, Math.max(0, startCrop.x + deltaX));
+        width = right - x;
+      } else if (mode.includes("e")) {
+        width = Math.min(100 - startCrop.x, Math.max(minimum, startCrop.width + deltaX));
+      }
+      if (mode.includes("n")) {
+        const bottom = startCrop.y + startCrop.height;
+        y = Math.min(bottom - minimum, Math.max(0, startCrop.y + deltaY));
+        height = bottom - y;
+      } else if (mode.includes("s")) {
+        height = Math.min(100 - startCrop.y, Math.max(minimum, startCrop.height + deltaY));
+      }
+    }
+    state.noteImageCrop.draft = {
+      ...startCrop,
+      active: true,
+      x,
+      y,
+      width,
+      height,
+    };
+    updateImageCropPreview();
+    event.preventDefault();
+    return;
+  }
+  const resize = state.noteImageResize;
+  if (resize?.pointerId === event.pointerId) {
+    const width = Math.min(100, Math.max(10, (resize.startWidth + event.clientX - resize.startX) / resize.editorWidth * 100));
+    resize.image.dataset.imageWidth = String(Math.round(width));
+    resize.image.style.width = `${width}%`;
+    if (resize.image.dataset.imageCropActive === "true") {
+      applyImageCropLayout(resize.image, resize.image.querySelector("img"), {
+        active: true,
+        mode: resize.image.dataset.imageCropMode,
+        x: Number(resize.image.dataset.imageCropX),
+        y: Number(resize.image.dataset.imageCropY),
+        width: Number(resize.image.dataset.imageCropWidth),
+        height: Number(resize.image.dataset.imageCropHeight),
+        aspect: Number(resize.image.dataset.imageCropAspect),
+      });
+    }
+    return;
+  }
+  const move = state.noteImageMove;
+  if (move?.pointerId !== event.pointerId) return;
+  const editorBounds = move.editorBounds;
+  const maxX = Math.max(0, 100 - Number(move.image.dataset.imageWidth));
+  const maxY = Math.max(0, 100 - move.imageHeightPercent);
+  move.image.dataset.imageX = String(Math.round(Math.min(maxX, Math.max(0, move.imageX + (event.clientX - move.startX) / editorBounds.width * 100))));
+  move.image.dataset.imageY = String(Math.round(Math.min(maxY, Math.max(0, move.imageY + (event.clientY - move.startY) / editorBounds.height * 100))));
+  move.image.style.left = `${move.image.dataset.imageX}%`;
+  move.image.style.top = `${move.image.dataset.imageY}%`;
+});
+
+function finishNoteImagePointer(event) {
+  if (state.noteImageCropDrag?.pointerId === event.pointerId) state.noteImageCropDrag = null;
+  if (state.noteImageResize?.pointerId === event.pointerId) {
+    state.noteImageResize = null;
+    syncDraftFromForm();
+  }
+  if (state.noteImageMove?.pointerId === event.pointerId) {
+    state.noteImageMove = null;
+    syncDraftFromForm();
+  }
+}
+
+root.addEventListener("pointerup", finishNoteImagePointer);
+root.addEventListener("pointercancel", finishNoteImagePointer);
 
 root.addEventListener("input", (event) => {
   if (event.target.closest("#note-editor-form")) syncDraftFromForm();
@@ -1953,6 +3052,7 @@ root.addEventListener("submit", (event) => {
   if (!title) return;
   const draftTasks = state.draft.tasks.map((task) => ({ text: task.text.trim(), done: task.done })).filter((task) => task.text);
   const now = Date.now();
+  const existingNote = state.notes.find((item) => item.id === state.draft.id);
   const note = {
     id: state.draft.id || (globalThis.crypto?.randomUUID?.() || `note-${now}`),
     title,
@@ -1962,15 +3062,21 @@ root.addEventListener("submit", (event) => {
     tasks: draftTasks,
     branches: state.draft.branches.filter((branch) => branch.title.trim() || branch.content.trim() || branch.tasks?.length),
     mentions: state.draft.mentions.map((mention) => ({ ...mention })),
-    createdAt: state.draft.id ? (state.notes.find((item) => item.id === state.draft.id)?.createdAt || now) : now,
+    createdAt: existingNote?.createdAt || now,
     updatedAt: now,
   };
   const existingIndex = state.notes.findIndex((item) => item.id === note.id);
   if (existingIndex >= 0) state.notes[existingIndex] = note;
   else state.notes.unshift(note);
+  const imageIdsToCheck = [
+    ...extractNoteImageIds(existingNote?.content),
+    ...state.pendingNoteImageIds,
+  ];
   state.selectedId = note.id;
   state.draft = freshDraft();
   saveNotes();
+  state.pendingNoteImageIds.clear();
+  void deleteUnreferencedNoteImages(imageIdsToCheck);
   closeEditor();
 });
 

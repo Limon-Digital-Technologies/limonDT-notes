@@ -1,6 +1,6 @@
 [package]
 name = "limon-notes"
-version = "1.0.1"
+version = "1.0.2"
 description = "Limon Notes"
 authors = ["Limon Digital Technologies"]
 edition = "2021"

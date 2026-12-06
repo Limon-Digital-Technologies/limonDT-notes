@@ -79,6 +79,24 @@
 .note-detail { height: 100%; overflow-y: auto; padding: 28px clamp(24px,5vw,56px); }
 .note-detail__header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding-bottom: 18px; border-bottom: 1px solid #eff1f6; }
 .note-detail__header h1 { margin: 10px 0 0; color: #242e42; font-size: clamp(24px,3vw,34px); letter-spacing: -1px; }
+.note-inline-editor { width: 100%; height: 100%; min-height: 0; overflow: hidden; }
+.note-inline-editor__form { display: flex; height: 100%; min-height: 0; flex-direction: column; }
+.note-inline-editor__scroll { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: 18px; overflow-y: auto; overscroll-behavior: contain; padding: 28px clamp(24px,5vw,56px); }
+.note-inline-editor__header { display: flex; flex-direction: column; gap: 14px; padding-bottom: 18px; border-bottom: 1px solid #eff1f6; }
+.note-inline-editor__title { width: 100%; min-height: 48px; padding: 0 0 7px; border: 0; border-bottom: 1px solid transparent; outline: 0; background: transparent; color: #242e42; font: inherit; font-size: clamp(24px,3vw,34px); font-weight: 800; letter-spacing: -1px; }
+.note-inline-editor__title::placeholder { color: #a1aabc; }
+.note-inline-editor__title:focus { border-bottom-color: #9eafff; }
+.note-inline-editor__controls { display: flex; align-items: flex-end; gap: 10px; }
+.note-inline-editor__controls label { display: flex; min-width: 130px; flex-direction: column; gap: 6px; color: #667187; font-size: 9px; font-weight: 800; }
+.note-inline-editor__controls select { min-height: 38px; padding: 0 10px; border: 1px solid #dfe5f0; border-radius: 9px; background: #fff; color: #28354c; font-size: 11px; }
+.note-inline-editor__controls select:focus { border-color: #9eafff; outline: 0; box-shadow: 0 0 0 3px rgba(67,97,238,.10); }
+.note-inline-editor__cancel { min-height: 38px; margin-left: auto; padding: 0 12px; border: 1px solid #e4e8f1; border-radius: 9px; background: #fff; color: #6874c8; font-size: 10px; font-weight: 800; cursor: pointer; }
+.note-inline-editor__cancel:hover { background: #f5f6ff; }
+.note-inline-editor__content .note-content-editor { min-height: 240px; padding: 16px; }
+.note-inline-editor__branches { padding: 12px 14px; border: 1px solid #e9edf4; border-radius: 12px; background: #fafbfe; }
+.note-inline-editor__branches summary { color: #59667b; font-size: 11px; font-weight: 800; cursor: pointer; }
+.note-inline-editor__branches .branches-editor { padding-top: 12px; }
+.note-inline-editor__actions { position: relative; z-index: 2; display: flex; flex: 0 0 auto; justify-content: flex-end; gap: 8px; padding: 12px clamp(24px,5vw,56px); border-top: 1px solid #eff1f6; background: #fff; }
 .item-dates { display: flex; flex-wrap: wrap; gap: 12px 20px; margin-top: 9px; }
 .item-dates > span { display: flex; align-items: baseline; gap: 5px; color: #939aaa; font-size: 9px; }
 .item-dates small { color: #a1a8b6; font-size: 8px; }
